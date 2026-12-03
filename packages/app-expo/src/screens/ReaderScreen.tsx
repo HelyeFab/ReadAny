@@ -1,3 +1,4 @@
+import { PenModeSheet } from "@/components/reader/PenModeSheet";
 import { MarkdownRenderer } from "@/components/chat/MarkdownRenderer";
 import { HighlightExportSheet } from "@/components/notes/HighlightExportSheet";
 import { BookmarkRibbon } from "@/components/reader/BookmarkRibbon";
@@ -16,6 +17,7 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   HeadphonesIcon,
+  HighlighterIcon,
   LanguagesIcon,
   MoreVerticalIcon,
   NotebookPenIcon,
@@ -52,9 +54,12 @@ import { useReadingSession } from "@readany/core/hooks/use-reading-session";
 import { createSelectionNoteMutation } from "@readany/core/reader";
 import { getPlatformService } from "@readany/core/services";
 import { getCSSFontFace, useFontStore } from "@readany/core/stores";
+import { HIGHLIGHT_COLOR_HEX } from "@readany/core/types";
 import type { HighlightColor, ReadSettings, TOCItem } from "@readany/core/types";
 import { eventBus } from "@readany/core/utils/event-bus";
 import { throttle } from "@readany/core/utils/throttle";
+import { stageReadingProgress, flushReadingProgress } from "@readany/core/sync/reading-progress";
+import { useSyncStore } from "@readany/core/stores/sync-store";
 import { Asset } from "expo-asset";
 import * as DocumentPicker from "expo-document-picker";
 /**
@@ -176,6 +181,9 @@ const LOCAL_FONT_SERVER_DIR = "readany-fonts";
 type Props = NativeStackScreenProps<RootStackParamList, "Reader">;
 type TTSSegment = VisibleTTSSegment;
 
+const AI_BUBBLE_SIZE = 52;
+const AI_BUBBLE_POSITION_KEY = "reader_ai_bubble_position";
+
 // ──────────────────────────── helpers ────────────────────────────
 
 function buildCustomFontFaceCSS(
@@ -230,6 +238,8 @@ export function ReaderScreen({ route, navigation }: Props) {
   const [showTOC, setShowTOC] = useState(false);
   const [tocActiveTab, setTocActiveTab] = useState<"toc" | "bookmarks">("toc");
   const [showSettings, setShowSettings] = useState(false);
+  const [showPenModes, setShowPenModes] = useState(false);
+  const [selectionNoteOnly, setSelectionNoteOnly] = useState(false);
   const [showSearch, setShowSearch] = useState(false);
   const [showNotebook, setShowNotebook] = useState(false);
   const [showTranslation, setShowTranslation] = useState(false);
@@ -277,6 +287,8 @@ export function ReaderScreen({ route, navigation }: Props) {
   // newest request may update AI context, otherwise a slow WebView reply from
   // the previous page can replace the page the user is actually viewing.
   const aiPageContextRequestRef = useRef(0);
+  const selectionSpeakRef = useRef<((text: string, cfi: string) => void) | null>(null);
+
   // Mediator ref so onRelocate can fire TTS continuation without direct hook dependency
   const ttsPendingContinueRef = useRef<{
     pendingTTSContinueCallbackRef: React.RefObject<(() => void) | null>;
@@ -284,7 +296,9 @@ export function ReaderScreen({ route, navigation }: Props) {
   } | null>(null);
 
   const bridgeRef = useRef<{
+    clearSelection: () => void;
     requestPageSnippet: () => void;
+    requestBookmarkPreviews: (bookmarks: Array<{ id: string; cfi: string; label?: string }>) => void;
     goNext: () => void;
     search: (query: string) => void;
     clearSearch: () => void;
@@ -414,11 +428,8 @@ export function ReaderScreen({ route, navigation }: Props) {
 
   // Throttled progress save (same as desktop - 5 seconds)
   const throttledSaveProgress = useRef(
-    throttle((bId: string, prog: number, cfi: string) => {
-      updateBook(bId, {
-        progress: prog,
-        currentCfi: cfi,
-      });
+    throttle(() => {
+      void flushReadingProgress().catch((error) => console.warn("[Reader] Progress save failed", error));
     }, 5000),
   ).current;
   const {
@@ -431,6 +442,19 @@ export function ReaderScreen({ route, navigation }: Props) {
     removeBookmark,
   } = useAnnotationStore();
   const book = useMemo(() => books.find((b) => b.id === bookId), [books, bookId]);
+  const localPositionClockRef = useRef(book?.progressUpdatedAt ?? 0);
+
+  const saveSelectionHighlight = useCallback((detail: SelectionEvent, color: HighlightColor) => {
+    if (!detail.cfi || !detail.text.trim()) return;
+    const annotations = useAnnotationStore.getState();
+    const existing = annotations.highlights.find(h => h.bookId === bookId && h.cfi === detail.cfi);
+    const now = Date.now();
+    if (existing) annotations.updateHighlight(existing.id, { color, updatedAt: now });
+    else annotations.addHighlight({ id: `hl-${now}-${Math.random().toString(36).slice(2, 6)}`, bookId, cfi: detail.cfi, text: detail.text, color, chapterTitle: currentChapter, createdAt: now, updatedAt: now });
+    bridgeRef.current?.addAnnotation({ value: detail.cfi, type: "highlight", color, note: existing?.note });
+    bridgeRef.current?.clearSelection();
+    setSelection(null);
+  }, [bookId, currentChapter]);
 
   // ── Filing this book's highlights to the server ───────────────────────────
   const annotationSync = useReaderAnnotationSync({ book, highlights, notes });
@@ -448,17 +472,32 @@ export function ReaderScreen({ route, navigation }: Props) {
   );
   const aiBubblePosition = useRef(new Animated.ValueXY(initialAIBubblePosition)).current;
   const aiBubbleCoordinatesRef = useRef(initialAIBubblePosition);
+  const aiBubbleMovedRef = useRef(false);
 
   const clampAIBubble = useCallback(
     (x: number, y: number) => ({
       x: Math.max(insets.left + 8, Math.min(windowWidth - insets.right - 60, x)),
       y: Math.max(
-        stableTopInset + 8,
-        Math.min(windowHeight - insets.bottom - 162, y),
+        insets.top,
+        Math.min(Math.max(insets.top, windowHeight - insets.bottom - AI_BUBBLE_SIZE), y),
       ),
     }),
-    [insets.bottom, insets.left, insets.right, stableTopInset, windowHeight, windowWidth],
+    [insets.bottom, insets.left, insets.right, insets.top, windowHeight, windowWidth],
   );
+  const clampAIBubbleRef = useRef(clampAIBubble);
+  clampAIBubbleRef.current = clampAIBubble;
+  useEffect(() => {
+    let cancelled = false;
+    void getPlatformService().kvGetItem(AI_BUBBLE_POSITION_KEY).then((raw) => {
+      if (!raw || cancelled || aiBubbleMovedRef.current) return;
+      const saved = JSON.parse(raw);
+      if (!saved || !Number.isFinite(saved.x) || !Number.isFinite(saved.y)) return;
+      const next = clampAIBubbleRef.current(saved.x, saved.y);
+      aiBubbleCoordinatesRef.current = next;
+      aiBubblePosition.setValue(next);
+    }).catch((error) => console.warn("[Reader] Could not restore AI button position", error));
+    return () => { cancelled = true; };
+  }, [aiBubblePosition]);
 
   const openAIChat = useCallback(() => {
     const aiContextRequest = ++aiPageContextRequestRef.current;
@@ -488,7 +527,11 @@ export function ReaderScreen({ route, navigation }: Props) {
             : start;
           aiBubbleCoordinatesRef.current = next;
           aiBubblePosition.setValue(next);
-          if (!moved) openAIChat();
+          if (moved) {
+            aiBubbleMovedRef.current = true;
+            void getPlatformService().kvSetItem(AI_BUBBLE_POSITION_KEY, JSON.stringify(next))
+              .catch((error) => console.warn("[Reader] Could not save AI button position", error));
+          } else openAIChat();
         },
         onPanResponderTerminate: () => {
           aiBubblePosition.setValue(aiBubbleCoordinatesRef.current);
@@ -514,6 +557,13 @@ export function ReaderScreen({ route, navigation }: Props) {
     requestPageSnippet: () => bridgeRef.current?.requestPageSnippet(),
   });
   const { isBookmarked, bookBookmarks, handleToggleBookmark } = bookmark;
+  const [bookmarkPreviewLabels, setBookmarkPreviewLabels] = useState<Record<string, string>>({});
+  useEffect(() => {
+    if (showTOC && tocActiveTab === "bookmarks") {
+      bridgeRef.current?.requestBookmarkPreviews(bookBookmarks);
+    }
+  }, [showTOC, tocActiveTab, bookBookmarks]);
+
 
   const suppressProgressTracking = useCallback((duration = PROGRAMMATIC_NAV_GUARD_MS) => {
     progressTrackingGuardUntilRef.current = Math.max(
@@ -630,9 +680,15 @@ export function ReaderScreen({ route, navigation }: Props) {
   const isFocused = useIsFocused();
   const [appActive, setAppActive] = useState(true);
   useEffect(() => {
-    const sub = AppState.addEventListener("change", (s: AppStateStatus) =>
-      setAppActive(s === "active"),
-    );
+    const sub = AppState.addEventListener("change", (s: AppStateStatus) => {
+      setAppActive(s === "active");
+      if (s !== "active") {
+        void flushReadingProgress().then(() => {
+          const sync = useSyncStore.getState();
+          if (sync.isConfigured && sync.config && "autoSync" in sync.config && sync.config.autoSync) return sync.syncNow();
+        }).catch((error) => console.warn("[Reader] Background save/sync failed", error));
+      }
+    });
     return () => sub.remove();
   }, []);
 
@@ -936,10 +992,21 @@ export function ReaderScreen({ route, navigation }: Props) {
             }
           }
         }
+        // Restoring a book is not new reading activity. Only stage subsequent
+        // movement (or a first position for a never-opened book).
+        if ((lastCfiRef.current && lastCfiRef.current !== detail.cfi) || !book?.currentCfi) {
+          const movedAt = Math.max(Date.now(), localPositionClockRef.current + 1);
+          localPositionClockRef.current = movedAt;
+          stageReadingProgress({ bookId, currentCfi: detail.cfi, progress: detail.fraction ?? 0, progressUpdatedAt: movedAt });
+          // Keep resume cards and an offline reopen current while the durable
+          // write is batched; do not start a second uncoordinated DB write.
+          useLibraryStore.setState((state) => ({ books: state.books.map((entry) => entry.id === bookId
+            ? { ...entry, currentCfi: detail.cfi, progress: detail.fraction ?? 0, progressUpdatedAt: movedAt }
+            : entry) }));
+          throttledSaveProgress();
+        }
         lastCfiRef.current = detail.cfi;
         setCurrentCfi(detail.cfi);
-        // Use throttled save instead of immediate update
-        throttledSaveProgress(bookId, detail.fraction ?? 0, detail.cfi);
       }
 
       // Mark translation ready after first successful relocate (CFI navigation done)
@@ -984,34 +1051,32 @@ export function ReaderScreen({ route, navigation }: Props) {
     onTocReady: (items: TOCItem[]) => {
       setToc(items);
     },
+    onDictionaryLookup: (detail) => {
+      if (!detail.text.trim()) return;
+      setSelection(null);
+      setDefinition({
+        word: detail.text.trim(),
+        baseForms: detail.baseForms ?? [],
+        context: detail.context,
+      });
+    },
     onSelection: (detail: SelectionEvent) => {
-      setSelection(detail);
-      if (detail.cfi && detail.text.trim()) {
-        const annotationState = useAnnotationStore.getState();
-        const existingHighlight = annotationState.highlights.find(
-          (highlight) => highlight.bookId === bookId && highlight.cfi === detail.cfi,
-        );
-
-        if (!existingHighlight) {
-          const color = useSettingsStore.getState().readSettings.defaultHighlightColor ?? "yellow";
-          const now = Date.now();
-          annotationState.addHighlight({
-            id: `hl-${now}-${Math.random().toString(36).slice(2, 6)}`,
-            bookId,
-            cfi: detail.cfi,
-            text: detail.text,
-            color,
-            chapterTitle: currentChapter,
-            createdAt: now,
-            updatedAt: now,
-          });
-          bridgeRef.current?.addAnnotation({
-            value: detail.cfi,
-            type: "highlight",
-            color,
-          });
-        }
-      }
+      if (!detail.cfi || !detail.text.trim()) return;
+      const settings = useSettingsStore.getState().readSettings;
+      const mode = settings.selectionAction ?? "menu";
+      setSelectionNoteOnly(mode === "note");
+      if (mode === "highlight") {
+        saveSelectionHighlight(detail, settings.defaultHighlightColor ?? "yellow");
+      } else if (mode === "translate") {
+        setSelection(null);
+        setTranslationText(detail.text);
+        setShowTranslation(true);
+        bridgeRef.current?.clearSelection();
+      } else if (mode === "speak") {
+        setSelection(null);
+        selectionSpeakRef.current?.(detail.text, detail.cfi);
+        bridgeRef.current?.clearSelection();
+      } else setSelection(detail);
       // Sync selection for AI tools
       if (detail.cfi) {
         readingContextService.updateSelection({
@@ -1077,6 +1142,7 @@ export function ReaderScreen({ route, navigation }: Props) {
       suppressReaderTapUntilRef.current = Date.now() + 650;
       const highlight = highlights.find((h) => h.cfi === detail.value);
       if (!highlight) return;
+      setSelectionNoteOnly(false);
       setSelection({
         text: highlight.text,
         cfi: highlight.cfi,
@@ -1103,6 +1169,7 @@ export function ReaderScreen({ route, navigation }: Props) {
     onPageSnippet: (_text: string) => {
       // page snippet handled by bookmark hook if pending
     },
+    onBookmarkPreviews: setBookmarkPreviewLabels,
     onBookmarkSnippet: (text: string) => {
       bookmark.onBookmarkSnippet(text);
     },
@@ -1124,6 +1191,7 @@ export function ReaderScreen({ route, navigation }: Props) {
       !showSearch &&
       !showTOC &&
       !showSettings &&
+      !showPenModes &&
       !showNotebook &&
       !showTTS &&
       !showTranslation &&
@@ -1145,6 +1213,7 @@ export function ReaderScreen({ route, navigation }: Props) {
       showSearch,
       showTOC,
       showSettings,
+      showPenModes,
       showNotebook,
       showTTS,
       showTranslation,
@@ -1236,61 +1305,19 @@ export function ReaderScreen({ route, navigation }: Props) {
     [bridge, updateReadSettings, computeEffectiveFontSize],
   );
 
-  // Selection popover handlers
-  const handleHighlight = useCallback(
-    (color: HighlightColor = readSettings.defaultHighlightColor ?? "yellow") => {
-      if (!selection) return;
-      updateReadSettings({ defaultHighlightColor: color });
+  selectionSpeakRef.current = tts.startSelectionTTS;
 
-      const existingHighlight = highlights.find(
-        (h) => h.bookId === bookId && h.cfi === selection.cfi,
-      );
-
-      if (existingHighlight) {
-        updateHighlight(existingHighlight.id, {
-          color,
-          updatedAt: Date.now(),
-        });
-        bridge.removeAnnotation({ value: existingHighlight.cfi });
-        bridge.addAnnotation({
-          value: existingHighlight.cfi,
-          type: "highlight",
-          color,
-          note: existingHighlight.note,
-        });
-        setSelection(null);
-        return;
-      }
-
-      const highlight = {
-        id: `hl-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        bookId,
-        cfi: selection.cfi,
-        text: selection.text,
-        color,
-        chapterTitle: currentChapter,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      };
-      addHighlight(highlight);
-      bridge.addAnnotation({ value: selection.cfi, type: "highlight", color });
-      setSelection(null);
-    },
-    [
-      selection,
-      readSettings.defaultHighlightColor,
-      updateReadSettings,
-      highlights,
-      bookId,
-      currentChapter,
-      addHighlight,
-      updateHighlight,
-      bridge,
-    ],
-  );
+  // Choosing a highlight makes subsequent drags use the same action and colour.
+  const handleHighlight = useCallback((color: HighlightColor = readSettings.defaultHighlightColor ?? "yellow") => {
+    if (!selection) return;
+    updateReadSettings({ selectionAction: "highlight", defaultHighlightColor: color });
+    saveSelectionHighlight(selection, color);
+  }, [selection, readSettings.defaultHighlightColor, updateReadSettings, saveSelectionHighlight]);
 
   const handleDismissSelection = useCallback(() => {
     setSelection(null);
+    setSelectionNoteOnly(false);
+    bridgeRef.current?.clearSelection();
   }, []);
 
   useEffect(() => {
@@ -1316,11 +1343,36 @@ export function ReaderScreen({ route, navigation }: Props) {
     };
   }, [bookId]);
 
+  const remotePositionPromptRef = useRef(false);
+  const lastSuggestedPositionRef = useRef(0);
   useEffect(() => {
     return eventBus.on("sync:completed", () => {
       void loadAnnotations(bookId);
+      if (AppState.currentState !== "active" || !lastCfiRef.current) return;
+      void (async () => {
+        const db = await import("@readany/core/db/database");
+        const latest = await db.getBook(bookId);
+        const clock = latest?.progressUpdatedAt ?? 0;
+        if (!latest?.currentCfi || latest.currentCfi === lastCfiRef.current ||
+            clock <= Math.max(lastSuggestedPositionRef.current, localPositionClockRef.current) || remotePositionPromptRef.current) return;
+        lastSuggestedPositionRef.current = clock;
+        localPositionClockRef.current = Math.max(localPositionClockRef.current, clock);
+        remotePositionPromptRef.current = true;
+        Alert.alert(
+          t("reader.syncedPositionTitle", "Continue from your other device?"),
+          t("reader.syncedPositionMessage", "A newer reading position is available ({{percent}}%).", { percent: Math.round(latest.progress * 100) }),
+          [
+            { text: t("reader.stayHere", "Stay here"), style: "cancel", onPress: () => { remotePositionPromptRef.current = false; } },
+            { text: t("reader.continueThere", "Continue there"), onPress: () => {
+              remotePositionPromptRef.current = false;
+              goToCFISafely(latest.currentCfi!);
+            } },
+          ],
+          { cancelable: true, onDismiss: () => { remotePositionPromptRef.current = false; } },
+        );
+      })().catch((error) => console.warn("[Reader] Could not check synced position", error));
     });
-  }, [bookId, loadAnnotations]);
+  }, [bookId, loadAnnotations, goToCFISafely, t]);
 
   // Save progress immediately on unmount
   useEffect(() => {
@@ -1329,19 +1381,12 @@ export function ReaderScreen({ route, navigation }: Props) {
         stopFileServer();
         fileServerRef.current = null;
       }
-      if (lastCfiRef.current) {
-        const db = require("@readany/core/db/database");
-        runWithDbRetry(
-          () =>
-            db.updateBook(bookId, {
-              progress: progressRef.current,
-              currentCfi: lastCfiRef.current,
-            }),
-          { attempts: 10, initialDelayMs: 150 },
-        ).catch((err: Error) => console.error("Failed to save progress on unmount:", err));
-      }
-      const { useSyncStore } = require("@readany/core/stores/sync-store");
-      useSyncStore.getState().syncNow?.();
+      void flushReadingProgress().then(() => {
+        const sync = useSyncStore.getState();
+        if (sync.isConfigured && sync.config && "autoSync" in sync.config && sync.config.autoSync) {
+          return sync.syncNow();
+        }
+      }).catch((error) => console.warn("[Reader] Could not save/sync on close", error));
     };
   }, [bookId]);
 
@@ -1849,6 +1894,17 @@ export function ReaderScreen({ route, navigation }: Props) {
         </Animated.View>
       )}
 
+      <PenModeSheet
+        visible={showPenModes}
+        mode={readSettings.selectionAction ?? "menu"}
+        color={readSettings.defaultHighlightColor ?? "yellow"}
+        onClose={() => setShowPenModes(false)}
+        onChange={(mode, color) => {
+          updateReadSettings({ selectionAction: mode, defaultHighlightColor: color });
+          setShowPenModes(false);
+        }}
+      />
+
       {/* Selection Popover */}
       <DefinitionSheet
         visible={definition !== null}
@@ -1862,15 +1918,16 @@ export function ReaderScreen({ route, navigation }: Props) {
 
       {selectionPopoverSelection && (
         <SelectionPopover
+          key={`${selectionPopoverSelection.cfi}:${selectionNoteOnly ? "note" : "menu"}`}
+          noteOnly={selectionNoteOnly}
           selection={selectionPopoverSelection}
           onHighlight={handleHighlight}
           onDismiss={handleDismissSelection}
-          onCopy={() => {
-            setSelection(null);
-          }}
+          onCopy={handleDismissSelection}
           onSpeak={(text, cfi) => {
+            updateReadSettings({ selectionAction: "speak" });
             tts.startSelectionTTS(text, cfi);
-            setSelection(null);
+            handleDismissSelection();
           }}
           onDefine={(text, baseForms, context) => {
             setSelection(null);
@@ -1887,6 +1944,7 @@ export function ReaderScreen({ route, navigation }: Props) {
             });
           }}
           onNote={(text, cfi) => {
+            updateReadSettings({ selectionAction: "note" });
             const mutation = createSelectionNoteMutation({
               bookId,
               cfi,
@@ -1917,6 +1975,7 @@ export function ReaderScreen({ route, navigation }: Props) {
             });
           }}
           onTranslate={(text) => {
+            updateReadSettings({ selectionAction: "translate" });
             setShowTranslation(true);
             setTranslationText(text);
           }}
@@ -2016,6 +2075,18 @@ export function ReaderScreen({ route, navigation }: Props) {
             },
           ]}
         >
+          <TouchableOpacity
+            accessibilityRole="button"
+            accessibilityLabel={t("reader.penAction", "Pen action")}
+            accessibilityHint={`${readSettings.selectionAction ?? "menu"}, ${readSettings.defaultHighlightColor ?? "yellow"}`}
+            style={[s.floatingToolBtn, readSettings.selectionAction === "highlight" && { backgroundColor: HIGHLIGHT_COLOR_HEX[readSettings.defaultHighlightColor ?? "yellow"] }]}
+            onPress={() => { handleDismissSelection(); setShowPenModes(true); }}
+          >
+            {readSettings.selectionAction === "note" ? <NotebookPenIcon size={20} color="#fff" />
+              : readSettings.selectionAction === "translate" ? <LanguagesIcon size={20} color="#fff" />
+              : readSettings.selectionAction === "speak" ? <HeadphonesIcon size={20} color="#fff" />
+              : <HighlighterIcon size={20} color={readSettings.selectionAction === "highlight" ? "#171717" : "#fff"} />}
+          </TouchableOpacity>
           <TouchableOpacity
             style={[
               s.floatingToolBtn,
@@ -2348,7 +2419,7 @@ export function ReaderScreen({ route, navigation }: Props) {
         visible={showTOC}
         activeTab={tocActiveTab}
         toc={toc}
-        bookmarks={bookBookmarks}
+        bookmarks={bookBookmarks.map((bm) => ({ ...bm, label: bookmarkPreviewLabels[bm.id] ?? bm.label }))}
         currentChapter={currentChapter}
         onClose={() => setShowTOC(false)}
         onTabChange={setTocActiveTab}

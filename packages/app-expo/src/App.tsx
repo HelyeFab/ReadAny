@@ -26,7 +26,8 @@ import { DarkTheme, DefaultTheme, NavigationContainer } from "@react-navigation/
 import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { LogBox, Platform, Text, View } from "react-native";
+import { AppState, LogBox, Platform, Text, View } from "react-native";
+import { useSyncStore } from "@readany/core/stores/sync-store";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -267,6 +268,18 @@ function AppInner() {
   const loadBooks = useLibraryStore((s) => s.loadBooks);
   useUpdateChecker();
   useAutoSync(loadBooks);
+  useEffect(() => {
+    let previous = AppState.currentState;
+    const sub = AppState.addEventListener("change", (next) => {
+      const resumed = next === "active" && previous !== "active";
+      previous = next;
+      const state = useSyncStore.getState();
+      if (resumed && state.isConfigured && state.config && "autoSync" in state.config && state.config.autoSync) {
+        void state.syncNow().catch((error) => console.warn("[Sync] Resume sync failed", error));
+      }
+    });
+    return () => sub.remove();
+  }, []);
 
   const navTheme = useMemo(
     () => ({

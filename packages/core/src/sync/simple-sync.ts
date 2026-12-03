@@ -1,3 +1,4 @@
+import { mergeReadingPosition } from "./reading-position-merge";
 /**
  * Simplified sync service — incremental, per-device, JSON-based.
  *
@@ -33,6 +34,7 @@ interface ExistingRecordState {
   timestamp: number;
   deletedAt?: number | null;
   coverUrl?: string | null;
+  position?: Record<string, unknown>;
 }
 
 export interface SimpleSyncOptions {
@@ -339,20 +341,29 @@ export async function applyChanges(
               : record;
 
           const localState = existingRecords.get(String(pkValue));
-          if (!options.forceApply && !shouldApplyRemoteRecord(record, timestampCol, localState)) {
+          const metadataWins = options.forceApply || shouldApplyRemoteRecord(record, timestampCol, localState);
+          const positionMerge = tableName === "books" && localState?.position
+            ? mergeReadingPosition(safeRecord, localState.position, !!metadataWins, !!options.forceApply)
+            : null;
+          if (!metadataWins && !positionMerge?.positionChanged) {
             skipped++;
           } else {
             try {
-              await upsertRecord(
-                db,
-                tableName,
-                preserveLocalCustomBookCover(safeRecord, localState),
-                pk,
-              );
+              if (!metadataWins && positionMerge?.positionChanged) {
+                // Update only position fields; a partial INSERT cannot satisfy
+                // books' required metadata columns on real SQLite adapters.
+                await db.execute(
+                  "UPDATE books SET progress = ?, current_cfi = ?, progress_updated_at = ? WHERE id = ?",
+                  [positionMerge.record.progress, positionMerge.record.current_cfi, positionMerge.record.progress_updated_at, pkValue],
+                );
+              } else {
+                await upsertRecord(db, tableName, preserveLocalCustomBookCover(positionMerge?.record ?? safeRecord, localState), pk);
+              }
               applied++;
               existingRecords.set(String(pkValue), {
-                timestamp: remoteTs,
-                deletedAt: normalizeDeletedAt(record.deleted_at),
+                timestamp: metadataWins ? remoteTs : localState?.timestamp ?? remoteTs,
+                deletedAt: metadataWins ? normalizeDeletedAt(record.deleted_at) : localState?.deletedAt,
+                position: tableName === "books" ? { ...localState?.position, ...(positionMerge?.record ?? safeRecord) } : undefined,
               });
             } catch (error) {
               if (isForeignKeyConstraintError(error)) {
@@ -565,6 +576,8 @@ async function loadExistingRecordStates(
   const coverUrlSelect =
     tableName === "books" && columns.has("cover_url") ? ", cover_url AS cover_url" : "";
 
+  const positionSelect = tableName === "books" && columns.has("progress_updated_at")
+    ? ", progress, current_cfi, progress_updated_at" : "";
   const chunkSize = 200;
   for (let offset = 0; offset < ids.length; offset += chunkSize) {
     const chunk = ids.slice(offset, offset + chunkSize);
@@ -574,8 +587,11 @@ async function loadExistingRecordStates(
       timestamp: number | null;
       deleted_at?: number | null;
       cover_url?: string | null;
+      progress?: number;
+      current_cfi?: string | null;
+      progress_updated_at?: number;
     }>(
-      `SELECT ${pk} AS id, ${timestampCol} AS timestamp${deletedAtSelect}${coverUrlSelect} FROM ${tableName} WHERE ${pk} IN (${placeholders})`,
+      `SELECT ${pk} AS id, ${timestampCol} AS timestamp${deletedAtSelect}${coverUrlSelect}${positionSelect} FROM ${tableName} WHERE ${pk} IN (${placeholders})`,
       chunk,
     );
 
@@ -584,6 +600,7 @@ async function loadExistingRecordStates(
         timestamp: row.timestamp ?? 0,
         deletedAt: normalizeDeletedAt(row.deleted_at),
         coverUrl: row.cover_url,
+        position: positionSelect ? { progress: row.progress, current_cfi: row.current_cfi, progress_updated_at: row.progress_updated_at, updated_at: row.timestamp } : undefined,
       });
     }
   }

@@ -35,6 +35,7 @@ interface BookRow {
   deleted_at: number | null;
   progress: number;
   current_cfi: string | null;
+  progress_updated_at?: number;
   is_vectorized: number;
   vectorize_progress: number;
   tags: string;
@@ -69,6 +70,7 @@ function rowToBook(row: BookRow): Book {
     deletedAt: row.deleted_at || undefined,
     progress: row.progress,
     currentCfi: row.current_cfi || undefined,
+    progressUpdatedAt: row.progress_updated_at ?? 0,
     isVectorized: row.is_vectorized === 1,
     vectorizeProgress: row.vectorize_progress,
     tags: parseJSON(row.tags, []),
@@ -318,6 +320,14 @@ export async function updateBook(id: string, updates: Partial<Book>): Promise<vo
 
   if (sets.length === 0) return;
 
+  if (updates.progress !== undefined || updates.currentCfi !== undefined) {
+    // A restore/layout event at the same location must not make stale progress newer.
+    const timestamp = updates.progressUpdatedAt ?? Date.now();
+    const changed = updates.currentCfi !== undefined ? "COALESCE(current_cfi, '') <> ?" : "progress <> ?";
+    sets.push(`progress_updated_at = CASE WHEN ${changed} THEN MAX(progress_updated_at + 1, ?) ELSE progress_updated_at END`);
+    values.push(updates.currentCfi ?? updates.progress ?? 0, timestamp);
+  }
+
   // Add sync tracking fields
   const deviceId = await getDeviceId();
   const syncVersion = await nextSyncVersion(database, "books");
@@ -330,7 +340,9 @@ export async function updateBook(id: string, updates: Partial<Book>): Promise<vo
   values.push(deviceId);
 
   values.push(id);
-  await database.execute(`UPDATE books SET ${sets.join(", ")} WHERE id = ?`, values);
+  const positionGuard = updates.progressUpdatedAt !== undefined ? " AND progress_updated_at <= ?" : "";
+  if (updates.progressUpdatedAt !== undefined) values.push(updates.progressUpdatedAt);
+  await database.execute(`UPDATE books SET ${sets.join(", ")} WHERE id = ?${positionGuard}`, values);
   eventBus.emit("book:updated", {
     bookId: id,
     changedFields: Object.keys(updates),

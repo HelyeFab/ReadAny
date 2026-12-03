@@ -584,6 +584,10 @@ export async function initDatabase(): Promise<void> {
         // Column already exists
       }
       try {
+        await database.execute("ALTER TABLE books ADD COLUMN progress_updated_at INTEGER NOT NULL DEFAULT 0");
+        await database.execute("UPDATE books SET progress_updated_at = updated_at WHERE current_cfi IS NOT NULL");
+      } catch { /* Already migrated. */ }
+      try {
         await database.execute("ALTER TABLE books ADD COLUMN deleted_at INTEGER");
       } catch {
         // Column already exists

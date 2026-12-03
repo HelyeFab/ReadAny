@@ -47,7 +47,10 @@ export type GesturePhase =
   /** The hold completed: this gesture is a selection and owns the pointer. */
   | "selecting";
 
+export type SelectionInput = "touch" | "pen";
+
 export interface GestureState {
+  input: SelectionInput;
   phase: GesturePhase;
   /** Where the pointer went down. The selection's anchor. */
   origin: Point | null;
@@ -60,7 +63,14 @@ export interface GestureState {
 }
 
 export function idleGesture(): GestureState {
-  return { phase: "idle", origin: null, focus: null, startedAt: 0, movedEarly: false };
+  return {
+    phase: "idle",
+    input: "touch",
+    origin: null,
+    focus: null,
+    startedAt: 0,
+    movedEarly: false,
+  };
 }
 
 function distance(a: Point, b: Point): number {
@@ -68,8 +78,19 @@ function distance(a: Point, b: Point): number {
 }
 
 /** A pointer went down. */
-export function onPointerDown(point: Point, now: number): GestureState {
-  return { phase: "pressing", origin: point, focus: point, startedAt: now, movedEarly: false };
+export function onPointerDown(
+  point: Point,
+  now: number,
+  input: SelectionInput = "touch",
+): GestureState {
+  return {
+    phase: "pressing",
+    input,
+    origin: point,
+    focus: point,
+    startedAt: now,
+    movedEarly: false,
+  };
 }
 
 /**
@@ -83,6 +104,9 @@ export function onPointerDown(point: Point, now: number): GestureState {
 export function onPointerMove(state: GestureState, point: Point): GestureState {
   if (state.phase === "idle" || !state.origin) return state;
 
+  if (state.phase === "pressing" && state.input === "pen" && distance(state.origin, point) > 3) {
+    return { ...state, phase: "selecting", focus: point };
+  }
   if (state.phase === "pressing") {
     const movedEarly = state.movedEarly || distance(state.origin, point) > SELECTION_HOLD_SLOP_PX;
     return { ...state, focus: point, movedEarly };

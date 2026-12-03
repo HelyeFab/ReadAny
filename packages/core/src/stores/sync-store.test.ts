@@ -3,6 +3,12 @@ import type { IPlatformService } from "../services/platform";
 import type { ISyncBackend, SyncConfig } from "../sync/sync-backend";
 import type { SyncResult } from "../sync/sync-types";
 
+const progressMocks = vi.hoisted(() => ({ flush: vi.fn(), revision: 0 }));
+vi.mock("../sync/reading-progress", () => ({
+  flushReadingProgress: progressMocks.flush,
+  getReadingProgressRevision: () => progressMocks.revision,
+}));
+
 const mockPlatformService = vi.hoisted(() => ({
   platformType: "desktop" as const,
   isMobile: false,
@@ -99,6 +105,8 @@ function getWebDavConfigFromState() {
 describe("useSyncStore", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    progressMocks.flush.mockReset().mockResolvedValue(undefined);
+    progressMocks.revision = 0;
     resetSyncStore();
     mockPlatformService.kvGetItem.mockResolvedValue(null);
     mockPlatformService.kvSetItem.mockResolvedValue(undefined);
@@ -562,6 +570,30 @@ describe("useSyncStore", () => {
     });
     expect(useSyncStore.getState().status).toBe("error");
     expect(useSyncStore.getState().error).toBe("WebDAV 认证失败，请检查用户名和应用密码是否正确。");
+  });
+
+  it("waits for the final position save before starting the remote snapshot", async () => {
+    useSyncStore.setState({ config: baseConfig, isConfigured: true, backendType: "webdav" });
+    mockPlatformService.kvGetItem.mockResolvedValue("secret");
+    let release!: () => void;
+    progressMocks.flush.mockImplementationOnce(() => new Promise<void>(resolve => { release = resolve; }));
+    const syncing = useSyncStore.getState().syncNow();
+    await vi.waitFor(() => expect(progressMocks.flush).toHaveBeenCalled());
+    expect(syncMocks.runSimpleSync).not.toHaveBeenCalled();
+    release(); await syncing;
+    expect(syncMocks.runSimpleSync).toHaveBeenCalledTimes(1);
+  });
+
+  it("publishes another snapshot if reading moved during an upload", async () => {
+    useSyncStore.setState({ config: baseConfig, isConfigured: true, backendType: "webdav" });
+    mockPlatformService.kvGetItem.mockResolvedValue("secret");
+    const result = { success: true, filesUploaded: 0, filesDownloaded: 0, filesUploadFailed: 0, filesDownloadFailed: 0 };
+    syncMocks.runSimpleSync.mockImplementationOnce(async () => {
+      progressMocks.revision++;
+      return result;
+    }).mockResolvedValue(result);
+    await useSyncStore.getState().syncNow();
+    expect(syncMocks.runSimpleSync).toHaveBeenCalledTimes(2);
   });
 
   it("returns the same promise when sync is already in progress", async () => {

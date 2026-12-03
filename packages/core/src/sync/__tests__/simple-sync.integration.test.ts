@@ -48,6 +48,8 @@ const TABLE_COLUMNS: Record<string, string[]> = {
     "updated_at",
     "deleted_at",
     "progress",
+    "current_cfi",
+    "progress_updated_at",
     "is_vectorized",
     "vectorize_progress",
     "sync_status",
@@ -211,6 +213,7 @@ class FakeSyncDb {
         .map((row) => ({
           id: row[pk],
           timestamp: row[timestampCol] ?? 0,
+          ...(extraSelects.includes("progress_updated_at") ? { progress: row.progress, current_cfi: row.current_cfi, progress_updated_at: row.progress_updated_at } : {}),
           ...(includeDeletedAt ? { deleted_at: row.deleted_at ?? null } : {}),
           ...(includeCoverUrl ? { cover_url: row.cover_url ?? null } : {}),
         })) as T[];
@@ -238,6 +241,12 @@ class FakeSyncDb {
         table_name: String(tableName),
         deleted_at: Number(deletedAt),
       });
+      return;
+    }
+
+    if (normalized === "UPDATE books SET progress = ?, current_cfi = ?, progress_updated_at = ? WHERE id = ?") {
+      const [progress, current_cfi, progress_updated_at, id] = params;
+      this.patch("books", String(id), { progress, current_cfi, progress_updated_at });
       return;
     }
 
@@ -402,6 +411,8 @@ function bookRow(overrides: Row = {}): Row {
     updated_at: 1000,
     deleted_at: null,
     progress: 0,
+    current_cfi: null,
+    progress_updated_at: 0,
     is_vectorized: 1,
     vectorize_progress: 0.5,
     sync_status: "local",
@@ -496,6 +507,42 @@ describe("simple sync convergence", () => {
     expect(deviceA.get("books", "book-1")?.title).toBe("Remote title");
     expect(deviceB.get("highlights", "hl-1")?.text).toBe("Local highlight");
     expect(deviceB.exportRecords()).toEqual(deviceA.exportRecords());
+  });
+
+  it("merges reading positions independently of newer title edits and supports reading backwards", async () => {
+    const target = new FakeSyncDb();
+    dbMocks.currentDb = target;
+    target.insert("books", bookRow({ title: "New title", updated_at: 9000, progress: 0.8, current_cfi: "page-80", progress_updated_at: 2000 }));
+    const remote = bookRow({ title: "Old title", updated_at: 5000, progress: 0.4, current_cfi: "page-40", progress_updated_at: 5000 });
+    await applyChanges({ deviceId: "other", timestamp: 10000, since: 0, tables: { books: { records: [remote], deletedIds: [] } } });
+    expect(target.get("books", "book-1")).toMatchObject({ title: "New title", progress: 0.4, current_cfi: "page-40", progress_updated_at: 5000 });
+    // A later metadata edit with an older position cannot reset the reading position.
+    await applyChanges({ deviceId: "other", timestamp: 12000, since: 0, tables: { books: { records: [{ ...remote, title: "Newest title", updated_at: 11000, progress_updated_at: 3000 }], deletedIds: [] } } });
+    expect(target.get("books", "book-1")).toMatchObject({ title: "Newest title", progress_updated_at: 5000, current_cfi: "page-40" });
+  });
+
+  it("converges two devices after opening stale metadata and deliberately reading backwards", async () => {
+    const backend = new MemoryBackend();
+    const deviceA = new FakeSyncDb();
+    const deviceB = new FakeSyncDb();
+    deviceA.insert("books", bookRow({ current_cfi: "page-10", progress: 0.1, progress_updated_at: 1000 }));
+    now = 2000;
+    await syncDevice("device-a", deviceA, backend);
+    await syncDevice("device-b", deviceB, backend);
+    deviceA.patch("books", "book-1", { current_cfi: "page-80", progress: 0.8, progress_updated_at: 3000, updated_at: 3000 });
+    deviceB.patch("books", "book-1", { title: "Edited on B", updated_at: 4000 });
+    now = 5000;
+    await syncDevice("device-a", deviceA, backend);
+    await syncDevice("device-b", deviceB, backend);
+    await syncDevice("device-a", deviceA, backend);
+    expect(deviceA.get("books", "book-1")).toMatchObject({ current_cfi: "page-80", title: "Edited on B" });
+    expect(deviceB.get("books", "book-1")).toMatchObject({ current_cfi: "page-80", title: "Edited on B" });
+    deviceB.patch("books", "book-1", { current_cfi: "page-40", progress: 0.4, progress_updated_at: 6000, updated_at: 6000 });
+    now = 7000;
+    await syncDevice("device-b", deviceB, backend);
+    await syncDevice("device-a", deviceA, backend);
+    expect(deviceA.get("books", "book-1")?.current_cfi).toBe("page-40");
+    expect(deviceA.exportRecords()).toEqual(deviceB.exportRecords());
   });
 
   it("applies parent tables before child tables even when remote JSON keys are child-first", async () => {

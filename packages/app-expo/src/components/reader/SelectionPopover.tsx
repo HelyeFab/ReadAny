@@ -50,6 +50,7 @@ const SELECTION_POPOVER_BELOW_OFFSET = 6;
 
 interface Props {
   selection: SelectionEvent;
+  noteOnly?: boolean;
   onHighlight: (color: HighlightColor) => void;
   onDismiss: () => void;
   onCopy: () => void;
@@ -65,6 +66,7 @@ interface Props {
 
 export function SelectionPopover({
   selection,
+  noteOnly = false,
   onHighlight,
   onDismiss,
   onCopy,
@@ -81,7 +83,7 @@ export function SelectionPopover({
   const colors = useColors();
   const { width: screenWidth, height: screenHeight } = useWindowDimensions();
   const s = useMemo(() => makeStyles(colors), [colors]);
-  const [showNoteModal, setShowNoteModal] = useState(false);
+  const [showNoteModal, setShowNoteModal] = useState(noteOnly);
   const [showColors, setShowColors] = useState(true);
   const [noteContent, setNoteContent] = useState(existingHighlight?.note || "");
   const existingHighlightNote = existingHighlight?.note || "";
@@ -206,8 +208,8 @@ export function SelectionPopover({
 
   return (
     <View style={[s.overlay]} pointerEvents="box-none">
-      <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={onDismiss} />
-      <View style={[s.popover, { left: position.x, top: position.y }]}>
+      {!noteOnly && <TouchableOpacity style={StyleSheet.absoluteFill} activeOpacity={1} onPress={onDismiss} />}
+      {!noteOnly && <View style={[s.popover, { left: position.x, top: position.y }]}>
         {showColors && (
           <View style={[s.colorRow, !hasExistingHighlight && s.colorRowWithActions]}>
             {HIGHLIGHT_COLORS.map((color) => (
@@ -280,13 +282,13 @@ export function SelectionPopover({
             </TouchableOpacity>
           )}
         </View>
-      </View>
+      </View>}
 
       <Modal
         visible={showNoteModal}
         transparent
         animationType="slide"
-        onRequestClose={() => setShowNoteModal(false)}
+        onRequestClose={() => { setShowNoteModal(false); if (noteOnly) onDismiss(); }}
       >
         <KeyboardAvoidingView
           style={s.modalOverlay}
@@ -294,12 +296,12 @@ export function SelectionPopover({
         >
           <TouchableOpacity
             style={StyleSheet.absoluteFill}
-            onPress={() => setShowNoteModal(false)}
+            onPress={() => { setShowNoteModal(false); if (noteOnly) onDismiss(); }}
           />
           <View style={s.noteModal}>
             <View style={s.noteModalHeader}>
               <Text style={s.noteModalTitle}>{t("reader.addNote", "添加笔记")}</Text>
-              <TouchableOpacity style={s.noteCloseBtn} onPress={() => setShowNoteModal(false)}>
+              <TouchableOpacity style={s.noteCloseBtn} onPress={() => { setShowNoteModal(false); if (noteOnly) onDismiss(); }}>
                 <XIcon size={20} color={colors.mutedForeground} />
               </TouchableOpacity>
             </View>
@@ -315,7 +317,7 @@ export function SelectionPopover({
               />
             </View>
             <View style={s.noteModalActions}>
-              <TouchableOpacity style={s.noteCancelBtn} onPress={() => setShowNoteModal(false)}>
+              <TouchableOpacity style={s.noteCancelBtn} onPress={() => { setShowNoteModal(false); if (noteOnly) onDismiss(); }}>
                 <Text style={s.noteCancelText}>{t("common.cancel", "取消")}</Text>
               </TouchableOpacity>
               <TouchableOpacity style={s.noteSaveBtn} onPress={handleSaveNote}>

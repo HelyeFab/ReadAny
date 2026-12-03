@@ -5,6 +5,7 @@
  */
 
 import { create } from "zustand";
+import { flushReadingProgress, getReadingProgressRevision } from "../sync/reading-progress";
 import { emitLibraryChanged } from "../events/library-events";
 import { getPlatformService } from "../services/platform";
 import { sanitizeS3RemoteRoot } from "../sync/s3-paths";
@@ -34,15 +35,22 @@ interface PersistedSyncRuntimeState {
 
 function runWithSyncLock(task: () => Promise<SyncResult | null>): Promise<SyncResult | null> {
   if (activeSyncPromise) return activeSyncPromise;
-
-  activeSyncPromise = task().finally(() => {
-    activeSyncPromise = null;
-  });
-
+  activeSyncPromise = (async () => {
+    let result: SyncResult | null = null;
+    let revision: number;
+    do {
+      revision = getReadingProgressRevision();
+      result = await task();
+      // A position moved while the previous snapshot was in flight. Publish
+      // another snapshot so closing during sync cannot lose the final page.
+    } while (result?.success && getReadingProgressRevision() !== revision);
+    return result;
+  })().finally(() => { activeSyncPromise = null; });
   return activeSyncPromise;
 }
 
 async function flushPendingReadingSession(): Promise<void> {
+  await flushReadingProgress();
   try {
     const { useReadingSessionStore } = await import("./reading-session-store");
     console.log("[SyncStore] Flushing pending reading session before sync...");

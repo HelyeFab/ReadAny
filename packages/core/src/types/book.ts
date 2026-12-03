@@ -46,6 +46,7 @@ export interface Book {
   lastOpenedAt?: number;
   updatedAt: number;
   deletedAt?: number;
+  progressUpdatedAt?: number; // Last actual reading movement, independent of metadata edits
   progress: number; // 0-1
   currentCfi?: string; // EPUB CFI position or PDF page marker (e.g. "page-5")
   isVectorized: boolean;
@@ -106,6 +107,7 @@ export interface ViewSettings {
 }
 
 export interface ReadSettings extends ViewSettings {
+  selectionAction?: "menu" | "highlight" | "note" | "translate" | "speak";
   showTopTitleProgress: boolean;
   showBottomTimeBattery: boolean;
   volumeButtonsPageTurn: boolean;
