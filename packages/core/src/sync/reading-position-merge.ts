@@ -5,12 +5,17 @@ export function mergeReadingPosition(
   const remoteClock = Number(remote.progress_updated_at ?? remote.updated_at ?? 0);
   const localClock = Number(local.progress_updated_at ?? local.updated_at ?? 0);
   const positionWins = force || remoteClock > localClock;
-  const hasPosition = typeof remote.current_cfi === "string" && typeof remote.progress === "number";
+  const hasPosition = typeof remote.progress === "number"
+    && (remote.current_cfi === undefined || typeof remote.current_cfi === "string");
   const positionChanged = hasPosition && positionWins;
   const record = metadataWins ? { ...remote } : { id: remote.id } as Record<string, unknown>;
   const winner = positionChanged ? remote : local;
   if (typeof winner.progress === "number") record.progress = winner.progress;
-  if (winner.current_cfi !== undefined) record.current_cfi = winner.current_cfi;
+  if (typeof winner.current_cfi === "string" && winner.current_cfi !== "") {
+    record.current_cfi = winner.current_cfi;
+  } else {
+    delete record.current_cfi;
+  }
   record.progress_updated_at = positionChanged ? remoteClock : localClock;
   return { record, positionChanged };
 }

@@ -244,9 +244,13 @@ class FakeSyncDb {
       return;
     }
 
-    if (normalized === "UPDATE books SET progress = ?, current_cfi = ?, progress_updated_at = ? WHERE id = ?") {
+    if (normalized === "UPDATE books SET progress = ?, current_cfi = COALESCE(?, current_cfi), progress_updated_at = ? WHERE id = ?") {
       const [progress, current_cfi, progress_updated_at, id] = params;
-      this.patch("books", String(id), { progress, current_cfi, progress_updated_at });
+      this.patch("books", String(id), {
+        progress,
+        current_cfi: current_cfi ?? this.get("books", String(id))?.current_cfi,
+        progress_updated_at,
+      });
       return;
     }
 
@@ -519,6 +523,16 @@ describe("simple sync convergence", () => {
     // A later metadata edit with an older position cannot reset the reading position.
     await applyChanges({ deviceId: "other", timestamp: 12000, since: 0, tables: { books: { records: [{ ...remote, title: "Newest title", updated_at: 11000, progress_updated_at: 3000 }], deletedIds: [] } } });
     expect(target.get("books", "book-1")).toMatchObject({ title: "Newest title", progress_updated_at: 5000, current_cfi: "page-40" });
+  });
+
+  it("applies percentage-only peer progress and preserves the stored CFI", async () => {
+    const target = new FakeSyncDb();
+    dbMocks.currentDb = target;
+    const local = bookRow({ progress: 0.8, current_cfi: "page-80", progress_updated_at: 2000 });
+    target.insert("books", local);
+    const remote = { id: "book-1", progress: 0.4, progress_updated_at: 5000 };
+    await applyChanges({ deviceId: "other", timestamp: 10000, since: 0, tables: { books: { records: [remote], deletedIds: [] } } });
+    expect(target.get("books", "book-1")).toEqual({ ...local, progress: 0.4, progress_updated_at: 5000 });
   });
 
   it("converges two devices after opening stale metadata and deliberately reading backwards", async () => {

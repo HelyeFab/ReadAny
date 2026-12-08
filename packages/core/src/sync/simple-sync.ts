@@ -353,8 +353,8 @@ export async function applyChanges(
                 // Update only position fields; a partial INSERT cannot satisfy
                 // books' required metadata columns on real SQLite adapters.
                 await db.execute(
-                  "UPDATE books SET progress = ?, current_cfi = ?, progress_updated_at = ? WHERE id = ?",
-                  [positionMerge.record.progress, positionMerge.record.current_cfi, positionMerge.record.progress_updated_at, pkValue],
+                  "UPDATE books SET progress = ?, current_cfi = COALESCE(?, current_cfi), progress_updated_at = ? WHERE id = ?",
+                  [positionMerge.record.progress, positionMerge.record.current_cfi ?? null, positionMerge.record.progress_updated_at, pkValue],
                 );
               } else {
                 await upsertRecord(db, tableName, preserveLocalCustomBookCover(positionMerge?.record ?? safeRecord, localState), pk);
