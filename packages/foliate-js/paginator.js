@@ -1995,7 +1995,27 @@ export class Paginator extends HTMLElement {
         this.#lastLayout = layout
         return layout
     }
+    // Fold/unfold arrives as several resizes plus attribute changes, and every
+    // one of them re-paginates the whole book. A host can suspend rendering for
+    // the duration and get a single render when it resumes.
+    #renderSuspended = false
+    #renderPending = false
+    suspendRender() {
+        this.#renderSuspended = true
+    }
+    resumeRender() {
+        if (!this.#renderSuspended) return
+        this.#renderSuspended = false
+        if (this.#renderPending) {
+            this.#renderPending = false
+            this.render()
+        }
+    }
     render() {
+        if (this.#renderSuspended) {
+            this.#renderPending = true
+            return
+        }
         if (this.#views.size === 0) return
         const primaryView = this.#primaryView
         if (!primaryView) return

@@ -348,19 +348,185 @@
     // padding. Same derivation as the desktop reader: paper = 99% of the window
     // (breathing room even at margin 0), outer text inset = margin + 0.5%·H.
     // All against renderer.clientWidth (foliate resolves the gap % against it).
+    let lastReflowMargin = null;
+    let lastReflowWidth = 0;
     function applyMobileReflowMargins(renderer, margin) {
       if (!renderer) return;
+      lastReflowMargin = margin;
       const windowWidth =
         renderer.clientWidth || window.innerWidth || document.documentElement.clientWidth || 393;
       const paper = windowWidth * 0.99;
       const g = margin / paper;
-      renderer.setAttribute('margin-top', margin + 'px');
-      renderer.setAttribute('margin-bottom', margin + 'px');
-      renderer.setAttribute('margin-left', '0px');
-      renderer.setAttribute('margin-right', '0px');
-      renderer.setAttribute('gap', g * 100 + '%');
-      renderer.setAttribute('max-inline-size', paper - margin + g * windowWidth + 'px');
+      // foliate re-paginates the whole book on EVERY attribute write, even an
+      // unchanged one, so only write what actually changed (a fold changes 2 of 6).
+      const setIfChanged = (name, value) => {
+        if (renderer.getAttribute(name) !== value) renderer.setAttribute(name, value);
+      };
+      setIfChanged('margin-top', margin + 'px');
+      setIfChanged('margin-bottom', margin + 'px');
+      setIfChanged('margin-left', '0px');
+      setIfChanged('margin-right', '0px');
+      setIfChanged('gap', g * 100 + '%');
+      setIfChanged('max-inline-size', paper - margin + g * windowWidth + 'px');
+      lastReflowWidth = windowWidth;
     }
+
+    // Folding/unfolding a phone resizes the window without reopening the book.
+    // max-inline-size above is in px for the width at open time, so recompute it
+    // for the new width (foliate's own ResizeObserver then re-paginates).
+    // TEMP fold debug readout (Honor hides app logcat). Remove once fixed.
+    const foldDbg = { resizes: 0, realigns: 0, last: '', t0: 0, ev: [] };
+    function foldEv(tag) {
+      const now = performance.now();
+      if (!foldDbg.t0 || now - foldDbg.t0 > 20000) { foldDbg.t0 = now; foldDbg.ev = []; }
+      foldDbg.ev.push(Math.round(now - foldDbg.t0) + ':' + tag);
+      if (foldDbg.ev.length > 14) foldDbg.ev.shift();
+    }
+    function foldDbgNote(msg) { foldDbg.last = new Date().toTimeString().slice(0, 8) + ' ' + msg; }
+    setInterval(() => {
+      let box = document.getElementById('__foldDbg');
+      if (!box) {
+        box = document.createElement('div');
+        box.id = '__foldDbg';
+        box.style.cssText = 'position:fixed;left:4px;bottom:40px;z-index:2147483647;pointer-events:none;' +
+          'background:rgba(255,255,0,.85);color:#000;font:11px monospace;padding:3px;white-space:pre;max-width:95vw;overflow:hidden';
+        document.body.appendChild(box);
+      }
+      const r = view && view.renderer;
+      const rect = r ? r.getBoundingClientRect() : null;
+      box.textContent = 'win ' + innerWidth + 'x' + innerHeight + ' dpr ' + devicePixelRatio +
+        ' | rend ' + (r ? r.clientWidth + 'x' + r.clientHeight : '-') +
+        (rect ? ' @' + Math.round(rect.left) : '') +
+        ' | mis ' + (r ? r.getAttribute('max-inline-size') : '-') +
+        ' | cols ' + (r && r.columnCount != null ? r.columnCount : '?') +
+        '\nsize ' + (r ? Math.round(r.size) : '-') + ' start ' + (r ? Math.round(r.start) : '-') +
+        ' page ' + (r ? r.page + '/' + r.pages : '-') + ' frac ' + (r && r.size ? (r.start / r.size).toFixed(2) : '-') +
+        '\nresizes ' + foldDbg.resizes + ' realigns ' + foldDbg.realigns + ' burst ' + resizeBurstActive +
+        ' | stable ' + String(lastStableCfi).slice(0, 48) + '\n' + foldDbg.last + '\n' + foldDbg.ev.join(' ');
+    }, 500);
+    // While a fold/unfold re-paginates, the page is hidden (intermediate layouts
+    // show other pages); say so instead of leaving a blank screen.
+    function showRefitIndicator(on) {
+      let el = document.getElementById('__refit');
+      if (!on) {
+        if (el) el.style.display = 'none';
+        if (view && view.style) {
+          view.style.transition = isEinkDisplay ? '' : 'opacity 150ms ease-out';
+          view.style.opacity = '1';
+          view.style.visibility = '';
+        }
+        return;
+      }
+      if (!el) {
+        el = document.createElement('div');
+        el.id = '__refit';
+        el.style.cssText = 'position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;' +
+          'justify-content:center;gap:12px;z-index:2147483646;pointer-events:none;font:14px system-ui,sans-serif;';
+        el.innerHTML = '<div class="__refit-spin"></div><div class="__refit-label">Fitting the page…</div>';
+        const st = document.createElement('style');
+        st.textContent = '.__refit-spin{width:28px;height:28px;border-radius:50%;border:3px solid currentColor;' +
+          'border-right-color:transparent;animation:__refitspin .8s linear infinite;opacity:.7}' +
+          '@keyframes __refitspin{to{transform:rotate(360deg)}}';
+        document.head.appendChild(st);
+        document.body.appendChild(el);
+      }
+      const color = (currentThemeColors && (currentThemeColors.muted || currentThemeColors.fg)) || '#7c7c82';
+      el.style.color = color;
+      el.querySelector('.__refit-spin').style.animation = isEinkDisplay ? 'none' : '';
+      el.style.display = 'flex';
+      if (view && view.style) {
+        view.style.transition = '';
+        view.style.opacity = '0';
+        view.style.visibility = 'hidden';
+      }
+    }
+
+    let reflowResizeTimer = null;
+    let lastStableCfi = null;
+    let lastStableFraction = null;
+    let resizeBurstActive = false;
+    let resizeAnchorCfi = null;
+    let resizeAnchorFraction = null;
+    let resizeGeneration = 0;
+    let resizeRevealFailsafe = null;
+    let settledWindowWidth = window.innerWidth;
+    window.addEventListener('resize', () => {
+      // Only a width change is a fold/unfold. Height-only changes (status bar
+      // hiding as a book opens, the keyboard) are left to foliate as before.
+      if (!resizeBurstActive && Math.abs(window.innerWidth - settledWindowWidth) < 2) return;
+      // An unfold arrives as several resizes (half-open, then flat). Every
+      // intermediate layout nudges foliate's anchor, so freeze the reading
+      // position from BEFORE the first one and return to it once settled.
+      // Pause re-pagination for the whole burst; one render happens at the end.
+      if (view && view.renderer && view.renderer.suspendRender) view.renderer.suspendRender();
+      foldDbg.resizes++;
+      foldEv('R' + innerWidth + 'x' + innerHeight);
+      if (!resizeBurstActive) {
+        resizeBurstActive = true;
+        // Hide the page while it re-paginates: the intermediate layouts show
+        // pages from elsewhere in the book until the realign below lands.
+        showRefitIndicator(true);
+        clearTimeout(resizeRevealFailsafe);
+        resizeRevealFailsafe = setTimeout(() => {
+          settledWindowWidth = window.innerWidth;
+          if (view && view.renderer && view.renderer.resumeRender) view.renderer.resumeRender();
+          showRefitIndicator(false);
+        }, 4000);
+        resizeAnchorCfi = lastStableCfi;
+        resizeAnchorFraction = lastStableFraction;
+      }
+      clearTimeout(reflowResizeTimer);
+      // A realign still awaiting navigation must not clear the anchor that a
+      // later resize in the same unfold still needs.
+      const generation = ++resizeGeneration;
+      reflowResizeTimer = setTimeout(async () => {
+        foldEv('T' + generation);
+        const renderer = view && view.renderer;
+        try {
+          if (!renderer) return;
+          if (view.isFixedLayout) {
+            applyFixedLayoutRendererSettings(renderer, currentPaginatedLayout);
+          } else if (lastReflowMargin != null) {
+            const width = renderer.clientWidth || window.innerWidth || 0;
+            if (width && Math.abs(width - lastReflowWidth) >= 2) {
+              const before = lastReflowWidth;
+              applyMobileReflowMargins(renderer, lastReflowMargin);
+              postToRN('debug', { message: '[Resize] reflow width ' + Math.round(before) + ' -> ' + Math.round(width) });
+            }
+          }
+          // One re-pagination for the new size and margins together.
+          if (renderer.resumeRender) renderer.resumeRender();
+          foldEv('r' + generation);
+          // Let foliate finish re-paginating, then go back to where the reader was.
+          await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+          // Return by fraction: the text-anchor (CFI -> rect) route silently gives
+          // up after a relayout and leaves the old pixel offset, half a page out.
+          // The fraction route lands on whole pages, like opening a book does.
+          foldEv('G' + generation);
+          if (resizeAnchorFraction != null) await view.goToFraction(resizeAnchorFraction);
+          else if (resizeAnchorCfi) await view.goTo(resizeAnchorCfi);
+          foldEv('g' + generation);
+          foldDbg.realigns++;
+          const rr = view.renderer;
+          const pageFrac = rr && rr.size ? rr.start / rr.size : 0;
+          foldDbgNote('realign frac ' + (resizeAnchorFraction != null ? resizeAnchorFraction.toFixed(4) : '-') +
+            ' -> page ' + pageFrac.toFixed(2) + (Math.abs(pageFrac - Math.round(pageFrac)) < 0.01 ? ' ALIGNED' : ' MISALIGNED'));
+        } catch (e) {
+          postToRN('debug', { message: '[Resize] realign failed ' + String(e) });
+          foldDbgNote('realign FAILED ' + String(e));
+        } finally {
+          if (generation !== resizeGeneration) { foldEv('x' + generation); return; }
+          if (renderer && renderer.resumeRender) renderer.resumeRender();
+          foldEv('SHOW');
+          settledWindowWidth = window.innerWidth;
+          clearTimeout(resizeRevealFailsafe);
+          showRefitIndicator(false);
+          resizeBurstActive = false;
+          resizeAnchorCfi = null;
+          resizeAnchorFraction = null;
+        }
+      }, 250);
+    });
 
     function applyRendererFlowMode(renderer) {
       if (!renderer || !view) return;
@@ -1648,6 +1814,10 @@
 
         var snippetTimer = null;
         el.addEventListener('relocate', (e) => {
+          if (!resizeBurstActive && e.detail && e.detail.cfi) {
+            lastStableCfi = e.detail.cfi;
+            if (typeof e.detail.fraction === 'number') lastStableFraction = e.detail.fraction;
+          }
           markLoaded();
           hideFootnoteTip();
           const detail = e.detail;

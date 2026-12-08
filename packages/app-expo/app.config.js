@@ -68,6 +68,7 @@ module.exports = {
         },
       ],
       "./plugins/withGradleMemory",
+      "./plugins/withFoldableConfigChanges",
       "expo-font",
       [
         "expo-image-picker",

@@ -580,14 +580,20 @@ export function ReaderScreen({ route, navigation }: Props) {
     [aiBubblePosition, clampAIBubble, openAIChat, showAIBubble, restAIBubble],
   );
 
+  // Keep the button on the same side when the window changes width (fold/unfold):
+  // one that sat against the right edge stays against the new right edge.
+  const aiBubbleWindowWidthRef = useRef(windowWidth);
   useEffect(() => {
-    const next = clampAIBubble(
-      aiBubbleCoordinatesRef.current.x,
-      aiBubbleCoordinatesRef.current.y,
-    );
+    const previousWidth = aiBubbleWindowWidthRef.current;
+    aiBubbleWindowWidthRef.current = windowWidth;
+    let { x, y } = aiBubbleCoordinatesRef.current;
+    if (previousWidth !== windowWidth && x + AI_BUBBLE_SIZE >= previousWidth / 2) {
+      x += windowWidth - previousWidth;
+    }
+    const next = clampAIBubble(x, y);
     aiBubbleCoordinatesRef.current = next;
     aiBubblePosition.setValue(next);
-  }, [aiBubblePosition, clampAIBubble]);
+  }, [aiBubblePosition, clampAIBubble, windowWidth]);
 
   // Restore the remembered position once; a drag that starts before it loads wins.
   useEffect(() => {
