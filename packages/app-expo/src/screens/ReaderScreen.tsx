@@ -220,6 +220,16 @@ function buildCustomFontFaceCSS(
 }
 
 // ──────────────────────────── ReaderScreen ────────────────────────────
+
+/** Onyx BOOX (and other e-ink makers) — motion on these panels ghosts. */
+function isEinkDevice(): boolean {
+  if (Platform.OS !== "android") return false;
+  const c = (Platform.constants ?? {}) as { Manufacturer?: string; Brand?: string; Model?: string };
+  return /onyx|boox|hisense.*a\d|bigme|meebook|pocketbook|kobo|remarkable/i.test(
+    `${c.Manufacturer ?? ""} ${c.Brand ?? ""} ${c.Model ?? ""}`,
+  );
+}
+
 export function ReaderScreen({ route, navigation }: Props) {
   const colors = useColors();
   const { mode: themeMode } = useTheme();
@@ -463,10 +473,36 @@ export function ReaderScreen({ route, navigation }: Props) {
   const { readerClock, batteryLevel, isBatteryCharging, stableTopInset, insets } =
     useReaderSystemInfo({ showSearch, isIPadLayout, shouldToggleSystemStatusBar, baseTopInset });
 
+  // The AI button may sit anywhere on the usable screen, edge to edge, and stays
+  // where the user last dropped it (remembered across books and restarts).
+  const AI_BUBBLE_SIZE = 52;
+  const AI_BUBBLE_POSITION_KEY = "reader_ai_bubble_position";
+  const aiBubbleUserDraggedRef = useRef(false);
+  const aiBubbleRestoredRef = useRef(false);
+  // Rests almost transparent so it does not compete with the text; fully visible
+  // while touched or dragged, then fades back.
+  const AI_BUBBLE_REST_OPACITY = 0.22;
+  const aiBubbleOpacity = useRef(new Animated.Value(AI_BUBBLE_REST_OPACITY)).current;
+  const showAIBubble = useCallback(() => {
+    aiBubbleOpacity.stopAnimation();
+    aiBubbleOpacity.setValue(1);
+  }, [aiBubbleOpacity]);
+  const restAIBubble = useCallback(() => {
+    if (isEinkDevice()) {
+      aiBubbleOpacity.setValue(AI_BUBBLE_REST_OPACITY);
+      return;
+    }
+    Animated.timing(aiBubbleOpacity, {
+      toValue: AI_BUBBLE_REST_OPACITY,
+      duration: 400,
+      delay: 700,
+      useNativeDriver: true,
+    }).start();
+  }, [aiBubbleOpacity]);
   const initialAIBubblePosition = useMemo(
     () => ({
-      x: Math.max(insets.left + 8, windowWidth - insets.right - 68),
-      y: Math.max(stableTopInset + 8, windowHeight - insets.bottom - 162),
+      x: Math.max(insets.left, windowWidth - insets.right - AI_BUBBLE_SIZE - 8),
+      y: Math.max(stableTopInset, windowHeight - insets.bottom - 162),
     }),
     [insets.bottom, insets.left, insets.right, stableTopInset, windowHeight, windowWidth],
   );
@@ -476,10 +512,10 @@ export function ReaderScreen({ route, navigation }: Props) {
 
   const clampAIBubble = useCallback(
     (x: number, y: number) => ({
-      x: Math.max(insets.left + 8, Math.min(windowWidth - insets.right - 60, x)),
+      x: Math.max(insets.left, Math.min(windowWidth - insets.right - AI_BUBBLE_SIZE, x)),
       y: Math.max(
-        insets.top,
-        Math.min(Math.max(insets.top, windowHeight - insets.bottom - AI_BUBBLE_SIZE), y),
+        stableTopInset,
+        Math.min(Math.max(stableTopInset, windowHeight - insets.bottom - AI_BUBBLE_SIZE), y),
       ),
     }),
     [insets.bottom, insets.left, insets.right, insets.top, windowHeight, windowWidth],
@@ -515,7 +551,9 @@ export function ReaderScreen({ route, navigation }: Props) {
         onMoveShouldSetPanResponderCapture: (_event, gesture) =>
           Math.abs(gesture.dx) + Math.abs(gesture.dy) > 3,
         onPanResponderTerminationRequest: () => false,
+        onPanResponderGrant: () => showAIBubble(),
         onPanResponderMove: (_event, gesture) => {
+          aiBubbleUserDraggedRef.current = true;
           const start = aiBubbleCoordinatesRef.current;
           aiBubblePosition.setValue(clampAIBubble(start.x + gesture.dx, start.y + gesture.dy));
         },
@@ -532,12 +570,14 @@ export function ReaderScreen({ route, navigation }: Props) {
             void getPlatformService().kvSetItem(AI_BUBBLE_POSITION_KEY, JSON.stringify(next))
               .catch((error) => console.warn("[Reader] Could not save AI button position", error));
           } else openAIChat();
+          restAIBubble();
         },
         onPanResponderTerminate: () => {
           aiBubblePosition.setValue(aiBubbleCoordinatesRef.current);
+          restAIBubble();
         },
       }),
-    [aiBubblePosition, clampAIBubble, openAIChat],
+    [aiBubblePosition, clampAIBubble, openAIChat, showAIBubble, restAIBubble],
   );
 
   useEffect(() => {
@@ -547,6 +587,25 @@ export function ReaderScreen({ route, navigation }: Props) {
     );
     aiBubbleCoordinatesRef.current = next;
     aiBubblePosition.setValue(next);
+  }, [aiBubblePosition, clampAIBubble]);
+
+  // Restore the remembered position once; a drag that starts before it loads wins.
+  useEffect(() => {
+    if (aiBubbleRestoredRef.current) return;
+    aiBubbleRestoredRef.current = true;
+    void getPlatformService()
+      .kvGetItem(AI_BUBBLE_POSITION_KEY)
+      .then((raw) => {
+        if (!raw || aiBubbleUserDraggedRef.current) return;
+        const saved = JSON.parse(raw) as { x?: unknown; y?: unknown };
+        const x = Number(saved.x);
+        const y = Number(saved.y);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        const next = clampAIBubble(x, y);
+        aiBubbleCoordinatesRef.current = next;
+        aiBubblePosition.setValue(next);
+      })
+      .catch(() => {});
   }, [aiBubblePosition, clampAIBubble]);
 
   // ── Bookmark ───────────────────────────────────────────────────────────────
@@ -685,7 +744,7 @@ export function ReaderScreen({ route, navigation }: Props) {
       if (s !== "active") {
         void flushReadingProgress().then(() => {
           const sync = useSyncStore.getState();
-          if (sync.isConfigured && sync.config && "autoSync" in sync.config && sync.config.autoSync) return sync.syncNow();
+          if (sync.isConfigured) return sync.syncNow();
         }).catch((error) => console.warn("[Reader] Background save/sync failed", error));
       }
     });
@@ -819,6 +878,7 @@ export function ReaderScreen({ route, navigation }: Props) {
         fontSize: computeEffectiveFontSize(settings.fontSize, settings.followSystemFontScale),
         lineHeight: settings.lineHeight,
         paragraphSpacing: settings.paragraphSpacing,
+        textWeight: settings.textWeight ?? 0,
         pageMargin: settings.pageMargin,
         fontTheme: settings.fontTheme,
         useBookFonts: settings.useBookFonts,
@@ -1065,7 +1125,13 @@ export function ReaderScreen({ route, navigation }: Props) {
       const settings = useSettingsStore.getState().readSettings;
       const mode = settings.selectionAction ?? "menu";
       setSelectionNoteOnly(mode === "note");
-      if (mode === "highlight") {
+      const existingHighlight = useAnnotationStore.getState().highlights.find(
+        (highlight) => highlight.bookId === bookId && highlight.cfi === detail.cfi,
+      );
+      if (mode === "highlight" && existingHighlight) {
+        // Selecting exactly an existing highlight again opens its menu.
+        setSelection(detail);
+      } else if (mode === "highlight") {
         saveSelectionHighlight(detail, settings.defaultHighlightColor ?? "yellow");
       } else if (mode === "translate") {
         setSelection(null);
@@ -1337,6 +1403,12 @@ export function ReaderScreen({ route, navigation }: Props) {
     setBookTitle(book.meta.title);
     updateBook(bookId, { lastOpenedAt: Date.now() });
     loadAnnotations(bookId);
+    // Pull now: if another device read further, the sync:completed handler below
+    // moves this book there a few seconds after it opens.
+    {
+      const { requestPositionSync } = require("@readany/core/hooks/use-auto-sync");
+      void requestPositionSync("book opened", 15_000);
+    }
 
     return () => {
       readingContextService.clearContext();
@@ -1383,9 +1455,7 @@ export function ReaderScreen({ route, navigation }: Props) {
       }
       void flushReadingProgress().then(() => {
         const sync = useSyncStore.getState();
-        if (sync.isConfigured && sync.config && "autoSync" in sync.config && sync.config.autoSync) {
-          return sync.syncNow();
-        }
+        if (sync.isConfigured) return sync.syncNow();
       }).catch((error) => console.warn("[Reader] Could not save/sync on close", error));
     };
   }, [bookId]);
@@ -1423,12 +1493,15 @@ export function ReaderScreen({ route, navigation }: Props) {
           fileName,
           mimeType,
           lastLocation,
+          lastProgress: typeof book.progress === "number" ? book.progress : undefined,
+          einkDisplay: isEinkDevice(),
           pageMargin: readSettings.pageMargin,
           paginatedLayout: readSettings.paginatedLayout,
           settings: {
             fontSize: readSettings.fontSize,
             lineHeight: readSettings.lineHeight,
             paragraphSpacing: readSettings.paragraphSpacing,
+            textWeight: readSettings.textWeight ?? 0,
             pageMargin: readSettings.pageMargin,
             fontTheme: readSettings.fontTheme,
             useBookFonts: readSettings.useBookFonts,
@@ -2119,6 +2192,7 @@ export function ReaderScreen({ route, navigation }: Props) {
             {
               left: 0,
               top: 0,
+              opacity: aiBubbleOpacity,
               transform: aiBubblePosition.getTranslateTransform(),
             },
           ]}

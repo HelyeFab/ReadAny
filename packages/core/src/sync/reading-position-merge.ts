@@ -2,7 +2,8 @@
 export function mergeReadingPosition(
   remote: Record<string, unknown>, local: Record<string, unknown>, metadataWins: boolean, force = false,
 ): { record: Record<string, unknown>; positionChanged: boolean } {
-  const remoteClock = Number(remote.progress_updated_at ?? remote.updated_at ?? 0);
+  // position_updated_at: the same clock under the name the Nov 2026 mate builds used.
+  const remoteClock = Number(remote.progress_updated_at ?? remote.position_updated_at ?? remote.updated_at ?? 0);
   const localClock = Number(local.progress_updated_at ?? local.updated_at ?? 0);
   const positionWins = force || remoteClock > localClock;
   const hasPosition = typeof remote.progress === "number"

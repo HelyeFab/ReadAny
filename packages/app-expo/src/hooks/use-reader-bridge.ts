@@ -59,6 +59,7 @@ export interface ReaderInitialSettings {
   fontSize?: number;
   lineHeight?: number;
   paragraphSpacing?: number;
+  textWeight?: number;
   justifyBodyText?: boolean;
   pageMargin?: number;
   fontTheme?: string;
@@ -156,6 +157,10 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
       fileName?: string;
       mimeType?: string;
       lastLocation?: string;
+      /** saved progress 0..1: fallback when lastLocation cannot be placed */
+      lastProgress?: number;
+      /** e-ink panel: page-turn feedback without motion */
+      einkDisplay?: boolean;
       pageMargin?: number;
       paginatedLayout?: "single" | "double";
       settings?: ReaderInitialSettings;
@@ -238,6 +243,13 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
     [inject],
   );
 
+  /** Drop the WebView's native text selection (and the pen preview). */
+  const clearSelection = useCallback(() => {
+    webViewRef.current?.injectJavaScript(
+      `try { handleCommand(${JSON.stringify({ type: "clearSelection" })}); } catch (e) {} true;`,
+    );
+  }, []);
+
   const addAnnotation = useCallback(
     (annotation: { value: string; type?: string; color?: string; note?: string }) => {
       const annotationStr = JSON.stringify(annotation);
@@ -295,6 +307,7 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
       fontSize?: number;
       lineHeight?: number;
       paragraphSpacing?: number;
+      textWeight?: number;
       justifyBodyText?: boolean;
       pageMargin?: number;
       fontTheme?: string;
@@ -351,10 +364,6 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
 
   const requestBookmarkPreviews = useCallback((bookmarks: Array<{ id: string; cfi: string; label?: string }>) => {
     inject(`window.requestBookmarkPreviews(${JSON.stringify(bookmarks)})`);
-  }, [inject]);
-
-  const clearSelection = useCallback(() => {
-    inject("window.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({type: 'clearSelection'}) }))");
   }, [inject]);
 
   const requestPageSnippet = useCallback(() => {
@@ -1006,6 +1015,7 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
       clearSearch,
       navigateSearch,
       addAnnotation,
+      clearSelection,
       removeAnnotation,
       highlightCFITemporarily,
       applySettings,
@@ -1013,7 +1023,6 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
       setNavigationLocked,
       setBookmarkPullState,
       requestPageSnippet,
-      clearSelection,
       requestBookmarkPreviews,
       getVisibleText,
       getVisibleTTSSegments,
@@ -1045,6 +1054,7 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
       clearSearch,
       navigateSearch,
       addAnnotation,
+      clearSelection,
       removeAnnotation,
       highlightCFITemporarily,
       applySettings,
@@ -1052,7 +1062,6 @@ export function useReaderBridge(callbacks: ReaderBridgeCallbacks) {
       setNavigationLocked,
       setBookmarkPullState,
       requestPageSnippet,
-      clearSelection,
       requestBookmarkPreviews,
       getVisibleText,
       getVisibleTTSSegments,

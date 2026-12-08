@@ -27,7 +27,6 @@ import * as SplashScreen from "expo-splash-screen";
 import { StatusBar } from "expo-status-bar";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { AppState, LogBox, Platform, Text, View } from "react-native";
-import { useSyncStore } from "@readany/core/stores/sync-store";
 import { GestureHandlerRootView } from "react-native-gesture-handler";
 import { KeyboardProvider } from "react-native-keyboard-controller";
 import { SafeAreaProvider } from "react-native-safe-area-context";
@@ -61,7 +60,7 @@ import { RootNavigator } from "@/navigation/RootNavigator";
 import { useLibraryStore } from "@/stores/library-store";
 import { ThemeProvider, useTheme } from "@/styles/ThemeContext";
 import { ui } from "@/styles/theme";
-import { useAutoSync } from "@readany/core/hooks/use-auto-sync";
+import { requestPositionSync, useAutoSync } from "@readany/core/hooks/use-auto-sync";
 
 installFeedbackLogCapture();
 
@@ -268,15 +267,14 @@ function AppInner() {
   const loadBooks = useLibraryStore((s) => s.loadBooks);
   useUpdateChecker();
   useAutoSync(loadBooks);
+  // Pull other devices' reading positions whenever the app comes back to the front,
+  // instead of waiting for the next 30-minute tick.
   useEffect(() => {
     let previous = AppState.currentState;
     const sub = AppState.addEventListener("change", (next) => {
       const resumed = next === "active" && previous !== "active";
       previous = next;
-      const state = useSyncStore.getState();
-      if (resumed && state.isConfigured && state.config && "autoSync" in state.config && state.config.autoSync) {
-        void state.syncNow().catch((error) => console.warn("[Sync] Resume sync failed", error));
-      }
+      if (resumed) void requestPositionSync("app foreground");
     });
     return () => sub.remove();
   }, []);
